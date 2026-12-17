@@ -2,8 +2,9 @@
 # SPDX-License-Identifier: Apache-2.0
 """Refresh catalog.json from Google's public Pixel build pages.
 
-Canary builds come from the Flash Station API, and the newest stable
-build for each codename comes from the same API. Device order, marketing
+Beta preview builds come from Google's OTA pages with their final
+incremental from the Flash Station API, and the newest stable build
+for each codename comes from the same API. Device order, marketing
 names, and launch SDK levels are read from catalog.json and written back
 unchanged. A run that learns nothing leaves the existing catalog alone.
 """
@@ -71,7 +72,7 @@ def read_url(url, extra_headers=None, timeout=20):
 def read_url_retry(url, extra_headers=None, timeout=20):
     try:
         return read_url(url, extra_headers, timeout)
-    except (urllib.error.URLError, TimeoutError, ssl.SSLError) as first:
+    except (urllib.error.URLError, TimeoutError, ssl.SSLError, ConnectionError) as first:
         print(f"retry {url}: {first}", file=sys.stderr)
         return read_url(url, extra_headers, timeout)
 
@@ -179,58 +180,57 @@ def find_api_key(page_html):
     return None
 
 
-def canary_from_builds(device, builds_json, scraped_name):
-    if not builds_json.lstrip().startswith("{"):
-        raise RateLimited(device)
-    root = json.loads(builds_json)
-    builds = root.get("flashstationBuild") or []
-    chosen = None
-    best_rank = -1
+def release_page_metadata(page_html):
+    fields = {}
+    for label in ("Release date", "Builds", "Security patch level"):
+        match = re.search(
+            r"<b>" + re.escape(label) + r"</b>\s*</td>\s*<td>([^<]+)</td>",
+            page_html,
+        )
+        if not match:
+            return None
+        fields[label] = html.unescape(match.group(1)).strip()
+    try:
+        release_date = datetime.strptime(fields["Release date"], "%B %d, %Y").date().isoformat()
+    except ValueError:
+        return None
+    security_patch = fields["Security patch level"]
+    if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", security_patch):
+        return None
+    return {
+        "build": fields["Builds"],
+        "securityPatch": security_patch,
+        "releaseDate": release_date,
+    }
+
+
+def beta_from_builds(device, builds, release_name, release_token, security_patch,
+                     release_date, scraped_name):
     for build in builds:
         if not isinstance(build, dict):
             continue
-        meta = build.get("previewMetadata") or {}
-        if not meta.get("canary"):
+        if build.get("releaseCandidateName") != release_name:
             continue
-        release_name = build.get("releaseCandidateName") or ""
-        build_id = str(build.get("buildId") or "")
-        if not release_name or not build_id:
+        incremental = str(build.get("buildId") or "")
+        if not incremental:
             continue
-        try:
-            rank = int(build_id)
-        except ValueError:
-            rank = 0
-        if rank <= best_rank:
-            continue
-        best_rank = rank
-        image_url = build.get("factoryImageDownloadUrl") or meta.get("factoryImageDownloadUrl") or ""
-        mid = meta.get("id") or ""
-        chosen = (release_name, build_id, mid if "canary-" in mid else None, image_url or None)
-    if chosen is None:
-        return None
-    release_name, incremental, canary_id, image_url = chosen
-    security_patch = patch_from_build_id(release_name)
-    if canary_id:
-        month = re.search(r"canary-(\d{4})(\d{2})", canary_id)
-        if month:
-            security_patch = f"{month.group(1)}-{month.group(2)}-05"
-    product = f"{device}_beta"
-    fingerprint = (
-        f"google/{product}/{device}:CANARY/{release_name}/{incremental}:user/release-keys"
-    )
-    return {
-        "pending_url": image_url,
-        "profile": profile(
+        target = build.get("target") or ""
+        product = target.rsplit("-user", 1)[0] if target.endswith("-user") else f"{device}_beta"
+        fingerprint = (
+            f"google/{product}/{device}:{release_token}/{release_name}/{incremental}"
+            ":user/release-keys"
+        )
+        return profile(
             device,
             model_name(device, scraped_name),
             product,
             fingerprint,
             release_name,
             security_patch,
-            None,
-            True,
-        ),
-    }
+            release_date,
+            False,
+        )
+    return None
 
 
 def fetch_builds(api_key, product):
@@ -315,97 +315,90 @@ def device_codenames(ota_html, factory_html):
     return devices, names
 
 
-def fetch_canary():
+def fetch_beta():
     versions_html = read_url_retry(GOOGLE_URL + "/about/versions", timeout=30)
     known = []
     seen_versions = set()
-    for match in re.finditer(r"https://developer\.android\.com/about/versions/(\d+)", versions_html):
+    for match in re.finditer(r"(?:https://developer\.android\.com)?/about/versions/(\d+)", versions_html):
         version = int(match.group(1))
         if version not in seen_versions:
             seen_versions.add(version)
             known.append(version)
     if not known:
-        return [], True, [], {}, []
+        return [], True, [], {}
     known.sort(reverse=True)
     versions = [known[0] + 1, *known]
-    qpr_pattern = re.compile(r'href="(/about/versions/\d+/qpr(\d+)/download-ota)"')
     flash_html = read_url_retry(FLASH_URL, timeout=30)
     api_key = find_api_key(flash_html)
     if not api_key:
         print("flash.android.com API key not found", file=sys.stderr)
-        return [], True, [], {}, []
+        return [], True, [], {}
 
     for version in versions:
         try:
-            latest_html = read_url_retry(f"{GOOGLE_URL}/about/versions/{version}", timeout=30)
-        except (urllib.error.URLError, TimeoutError, ssl.SSLError) as error:
+            version_html = read_url_retry(f"{GOOGLE_URL}/about/versions/{version}", timeout=30)
+        except (urllib.error.URLError, TimeoutError, ssl.SSLError, ConnectionError) as error:
             print(f"version {version} skipped: {error}", file=sys.stderr)
             continue
-        best_qpr = -1
-        best_path = None
-        for match in qpr_pattern.finditer(latest_html):
-            qpr_num = int(match.group(2))
-            if qpr_num > best_qpr:
-                best_qpr = qpr_num
-                best_path = match.group(1)
-        if best_path is None:
-            continue
+        qpr_pattern = re.compile(rf'/about/versions/{version}/qpr(\d+)(?:/|")')
+        qprs = [int(match.group(1)) for match in qpr_pattern.finditer(version_html)]
+        if qprs:
+            best_path = f"/about/versions/{version}/qpr{max(qprs)}/download-ota"
+            release_token = str(version)
+        else:
+            best_path = f"/about/versions/{version}/download-ota"
+            release_token = "DEV"
         try:
             ota_html = read_url_retry(GOOGLE_URL + best_path, timeout=30)
-        except (urllib.error.URLError, TimeoutError, ssl.SSLError) as error:
+        except (urllib.error.URLError, TimeoutError, ssl.SSLError, ConnectionError) as error:
             print(f"OTA page skipped: {error}", file=sys.stderr)
             continue
-        factory_path = best_path.replace("/download-ota", "/download")
-        try:
-            factory_html = read_url_retry(GOOGLE_URL + factory_path, timeout=30)
-        except (urllib.error.URLError, TimeoutError, ssl.SSLError) as error:
-            print(f"factory page skipped: {error}", file=sys.stderr)
-            factory_html = ""
-        devices, scraped_names = device_codenames(ota_html, factory_html)
+        metadata = release_page_metadata(ota_html)
+        if metadata is None:
+            continue
+        devices, scraped_names = device_codenames(ota_html, "")
         if not devices:
             continue
 
         pending = []
-        no_canary = []
+        no_beta = []
         stopped = False
         for device in devices:
             product = f"{device}_beta"
-            url = (
-                "https://content-flashstation-pa.googleapis.com/v1/builds"
-                f"?product={product}&key={api_key}"
-            )
             try:
-                body = read_url(
-                    url,
-                    extra_headers={
-                        "Referer": FLASH_URL,
-                        "X-Goog-Api-Key": api_key,
-                    },
-                    timeout=20,
+                builds = fetch_builds(api_key, product)
+                built = beta_from_builds(
+                    device,
+                    builds,
+                    metadata["build"],
+                    release_token,
+                    metadata["securityPatch"],
+                    metadata["releaseDate"],
+                    scraped_names.get(device),
                 )
-                built = canary_from_builds(device, body, scraped_names.get(device))
             except RateLimited:
                 print(f"flashstation rate-limited at {product}, stopping crawl", file=sys.stderr)
                 stopped = True
                 break
             except urllib.error.HTTPError as error:
-                print(f"canary fetch failed for {device}: HTTP {error.code}", file=sys.stderr)
+                print(f"beta fetch failed for {device}: HTTP {error.code}", file=sys.stderr)
+                stopped = True
                 if error.code in (403, 429):
-                    stopped = True
                     break
                 continue
-            except (urllib.error.URLError, TimeoutError, ssl.SSLError, json.JSONDecodeError):
-                print(f"canary fetch failed for {device}", file=sys.stderr)
+            except (urllib.error.URLError, TimeoutError, ssl.SSLError,
+                    ConnectionError, json.JSONDecodeError):
+                print(f"beta fetch failed for {device}", file=sys.stderr)
+                stopped = True
                 continue
             if built is None:
-                no_canary.append(device)
+                no_beta.append(device)
                 continue
             pending.append(built)
 
-        profiles = with_release_dates(pending)
-        if profiles or no_canary:
-            return profiles, stopped, devices, scraped_names, no_canary
-    return [], True, [], {}, []
+        if pending or no_beta:
+            return pending, stopped, devices, scraped_names
+    return [], True, [], {}
 
 
 def with_release_dates(pending):
@@ -449,7 +442,8 @@ def fetch_stable(qpr_devices, names):
                 stopped = True
                 break
             continue
-        except (urllib.error.URLError, TimeoutError, ssl.SSLError, json.JSONDecodeError):
+        except (urllib.error.URLError, TimeoutError, ssl.SSLError,
+                ConnectionError, json.JSONDecodeError):
             print(f"stable fetch failed for {device}", file=sys.stderr)
             continue
         build = newest_stable_build(builds)
@@ -529,23 +523,17 @@ def main():
     previous_stable = (existing or {}).get("stable") or []
 
     try:
-        canary, stopped, qpr_devices, names, no_canary = fetch_canary()
-    except (urllib.error.URLError, TimeoutError, ssl.SSLError):
-        print("canary crawl failed", file=sys.stderr)
-        canary, stopped, qpr_devices, names, no_canary = [], True, [], {}, []
+        beta, stopped, beta_devices, names = fetch_beta()
+    except (urllib.error.URLError, TimeoutError, ssl.SSLError, ConnectionError):
+        print("beta crawl failed", file=sys.stderr)
+        beta, stopped, beta_devices, names = [], True, [], {}
     try:
-        stable, stable_stopped = fetch_stable(qpr_devices, names)
-    except (urllib.error.URLError, TimeoutError, ssl.SSLError):
+        stable, stable_stopped = fetch_stable(beta_devices, names)
+    except (urllib.error.URLError, TimeoutError, ssl.SSLError, ConnectionError):
         print("stable crawl failed", file=sys.stderr)
         stable, stable_stopped = [], True
 
-    have = {item["codename"] for item in canary}
-    for item in stable:
-        if item["codename"] in no_canary and item["codename"] not in have:
-            canary.append(item)
-            have.add(item["codename"])
-
-    profiles = merge_profiles(canary, previous_profiles, stopped or not canary)
+    profiles = merge_profiles(beta, previous_profiles, stopped or not beta)
     stable = merge_profiles(stable, previous_stable, stable_stopped or not stable)
     if not profiles and not stable:
         print("catalog refresh produced nothing", file=sys.stderr)
